@@ -1,0 +1,8 @@
+{
+  "tooltip.async_explorer_maps.locating": "正在异步定位目标结构...",
+  "item.async_explorer_maps.not_found": "未探明的探险家地图（范围内无目标结构）",
+  "command.async_explorer_maps.clear_self": "已清除你的 %s 条探险家地图去重记录。",
+  "command.async_explorer_maps.clear_structure": "已清除你关于 %2$s 的 %1$s 条探险家地图去重记录。",
+  "command.async_explorer_maps.clear_all": "已清除全服所有玩家的 %s 条探险家地图去重记录。",
+  "command.async_explorer_maps.status": "探险家地图去重记录：当前维度 %2$s 共 %1$s 条（总计 %3$s 条）。"
+}

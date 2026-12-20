@@ -1,0 +1,21 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "com.asyncexplorermaps.mixin",
+  "plugin": "com.asyncexplorermaps.mixin.AsyncExplorerMapsMixinPlugin",
+  "compatibilityLevel": "JAVA_21",
+  "mixins": [
+    "AbstractVillagerMixin",
+    "ChunkGeneratorMixin",
+    "ExplorationMapFunctionMixin",
+    "MapItemMixin",
+    "NumismaticSellMapFactoryMixin",
+    "ServerLevelMixin",
+    "TreasureMapForEmeraldsMixin",
+    "VillagerEntityMixin"
+  ],
+  "client": [],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

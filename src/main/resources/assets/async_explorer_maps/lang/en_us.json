@@ -1,0 +1,8 @@
+{
+  "tooltip.async_explorer_maps.locating": "Locating destination asynchronously...",
+  "item.async_explorer_maps.not_found": "Uncharted Explorer Map (No structure in range)",
+  "command.async_explorer_maps.clear_self": "Cleared %s recorded explorer map location(s) from your history.",
+  "command.async_explorer_maps.clear_structure": "Cleared %s recorded location(s) for %s from your history.",
+  "command.async_explorer_maps.clear_all": "Cleared %s recorded explorer map location(s) across all players.",
+  "command.async_explorer_maps.status": "Explorer map history: %s location(s) in %s (%s total)."
+}
