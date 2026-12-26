@@ -9,6 +9,7 @@ import net.minecraft.ChatFormatting;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderSet;
+import net.minecraft.core.SectionPos;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
@@ -36,6 +37,7 @@ import org.jetbrains.annotations.Nullable;
 
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -60,12 +62,26 @@ public final class AsyncExplorerMapManager {
     private static final AtomicInteger THREAD_COUNTER = new AtomicInteger(1);
     private static final AtomicLong SERVER_EPOCH = new AtomicLong(0L);
 
-    private static final ExecutorService EXECUTOR = Executors.newFixedThreadPool(2, runnable -> {
+    private static final ExecutorService EXECUTOR = Executors.newSingleThreadExecutor(runnable -> {
         Thread thread = new Thread(runnable, "async-explorer-maps-" + THREAD_COUNTER.getAndIncrement());
         thread.setDaemon(true);
         thread.setPriority(Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 1));
         return thread;
     });
+
+    private record SharedSearchKey(
+            ResourceLocation dimension,
+            String targetKey,
+            int regionX,
+            int regionZ,
+            int searchRadius,
+            @Nullable UUID excludeForPlayer
+    ) {
+    }
+
+    private static final class InFlightSearch {
+        final List<PendingExplorerMapComponent> waiters = new ArrayList<>();
+    }
 
     private record ResolvedMapResult(
             boolean found,
@@ -81,6 +97,8 @@ public final class AsyncExplorerMapManager {
         }
     }
 
+    private static final Object IN_FLIGHT_LOCK = new Object();
+    private static final Map<SharedSearchKey, InFlightSearch> IN_FLIGHT_BY_KEY = new HashMap<>();
     private static final Map<UUID, ResolvedMapResult> RESOLVED_BY_REQUEST = new ConcurrentHashMap<>();
     private static final Set<UUID> IN_FLIGHT_REQUESTS = ConcurrentHashMap.newKeySet();
     private static final Map<UUID, WeakReference<ItemStack>> LIVE_STACKS = new ConcurrentHashMap<>();
@@ -91,8 +109,11 @@ public final class AsyncExplorerMapManager {
 
     public static void onServerStopping() {
         SERVER_EPOCH.incrementAndGet();
+        synchronized (IN_FLIGHT_LOCK) {
+            IN_FLIGHT_BY_KEY.clear();
+            IN_FLIGHT_REQUESTS.clear();
+        }
         RESOLVED_BY_REQUEST.clear();
-        IN_FLIGHT_REQUESTS.clear();
         LIVE_STACKS.clear();
         PENDING_BUYERS.clear();
         ZeroChunkStructureLocator.clearCache();
@@ -468,13 +489,44 @@ public final class AsyncExplorerMapManager {
         }
     }
 
+    private static SharedSearchKey makeSharedSearchKey(ServerLevel level, PendingExplorerMapComponent pending) {
+        int regionChunks;
+        try {
+            regionChunks = AsyncExplorerMapsConfig.CACHE_REGION_CHUNKS.get();
+        } catch (Throwable ignored) {
+            regionChunks = 16;
+        }
+        int chunkX = SectionPos.blockToSectionCoord(pending.originPos().getX());
+        int chunkZ = SectionPos.blockToSectionCoord(pending.originPos().getZ());
+        return new SharedSearchKey(
+                level.dimension().location(),
+                ZeroChunkStructureLocator.canonicalSpecsCacheKey(pending.effectiveTargetSpecs()),
+                ZeroChunkStructureLocator.quantizeRegion(chunkX, regionChunks),
+                ZeroChunkStructureLocator.quantizeRegion(chunkZ, regionChunks),
+                Math.max(1, Math.min(ZeroChunkStructureLocator.MAX_RADIUS_CHUNKS, pending.searchRadius())),
+                pending.excludeForPlayer().orElse(null)
+        );
+    }
+
     private static void submitBackgroundResolution(
             ServerLevel level,
             PendingExplorerMapComponent pending,
             @Nullable Map<ResourceLocation, Set<Long>> excludedByStructure
     ) {
-        if (!IN_FLIGHT_REQUESTS.add(pending.requestId())) {
-            return;
+        SharedSearchKey searchKey = makeSharedSearchKey(level, pending);
+        InFlightSearch search;
+        synchronized (IN_FLIGHT_LOCK) {
+            if (!IN_FLIGHT_REQUESTS.add(pending.requestId())) {
+                return;
+            }
+            InFlightSearch existing = IN_FLIGHT_BY_KEY.get(searchKey);
+            if (existing != null) {
+                existing.waiters.add(pending);
+                return;
+            }
+            search = new InFlightSearch();
+            search.waiters.add(pending);
+            IN_FLIGHT_BY_KEY.put(searchKey, search);
         }
 
         long epoch = SERVER_EPOCH.get();
@@ -484,6 +536,7 @@ public final class AsyncExplorerMapManager {
 
         EXECUTOR.execute(() -> {
             AtomicBoolean cancel = new AtomicBoolean(false);
+            boolean scheduledMainThread = false;
             try {
                 if (SERVER_EPOCH.get() != epoch || !level.getServer().isRunning()) {
                     return;
@@ -503,76 +556,117 @@ public final class AsyncExplorerMapManager {
                         ? matchedStructure.unwrapKey().map(ResourceKey::location).orElse(null)
                         : null;
 
-                byte[] previewColors = null;
+                // Precompute biome preview colors once per unique zoom across all coalesced waiters
+                Map<Byte, byte[]> previewsByZoom = new HashMap<>();
                 if (foundPos != null) {
-                    int centerX = FastBiomePreviewRenderer.snapMapCenter(foundPos.getX(), pending.zoom());
-                    int centerZ = FastBiomePreviewRenderer.snapMapCenter(foundPos.getZ(), pending.zoom());
-                    previewColors = FastBiomePreviewRenderer.computePreviewColors(
-                            biomeSource, sampler, centerX, centerZ, pending.zoom()
-                    );
+                    List<PendingExplorerMapComponent> snapshotWaiters;
+                    synchronized (IN_FLIGHT_LOCK) {
+                        snapshotWaiters = List.copyOf(search.waiters);
+                    }
+                    for (PendingExplorerMapComponent waiter : snapshotWaiters) {
+                        byte z = waiter.zoom();
+                        previewsByZoom.computeIfAbsent(z, zoomKey -> {
+                            int centerX = FastBiomePreviewRenderer.snapMapCenter(foundPos.getX(), zoomKey);
+                            int centerZ = FastBiomePreviewRenderer.snapMapCenter(foundPos.getZ(), zoomKey);
+                            return FastBiomePreviewRenderer.computePreviewColors(
+                                    biomeSource, sampler, centerX, centerZ, zoomKey
+                            );
+                        });
+                    }
                 }
 
-                ResourceLocation finalDecorationId = (pending.autoDecoration() && matchedStructure != null)
-                        ? decorationHolderToId(resolveAutoDecoration(matchedStructure))
-                        : pending.decorationId();
-                String finalDisplayName = (pending.autoDisplayName() && matchedStructure != null)
-                        ? resolveAutoDisplayName(matchedStructure)
-                        : pending.displayNameKey();
-
                 final BlockPos finalFound = foundPos;
-                final byte[] finalPreview = previewColors;
+                final Holder<Structure> finalMatchedStructure = matchedStructure;
+                final ResourceLocation finalMatchedId = matchedStructureId;
+                scheduledMainThread = true;
                 level.getServer().execute(() -> {
+                    List<PendingExplorerMapComponent> allWaiters = detachInFlightSearch(searchKey, search);
                     if (SERVER_EPOCH.get() != epoch) {
                         return;
                     }
-                    completeOnMainThread(level, pending, finalFound, matchedStructureId, finalPreview, finalDecorationId, finalDisplayName);
+                    completeGroupOnMainThread(level, allWaiters, finalFound, finalMatchedStructure, finalMatchedId, previewsByZoom);
                 });
             } catch (Throwable t) {
                 AsyncExplorerMaps.LOGGER.warn("Failed to asynchronously resolve Explorer Map for {}", specs, t);
             } finally {
-                IN_FLIGHT_REQUESTS.remove(pending.requestId());
+                if (!scheduledMainThread) {
+                    detachInFlightSearch(searchKey, search);
+                }
             }
         });
     }
 
-    private static void completeOnMainThread(
+    private static List<PendingExplorerMapComponent> detachInFlightSearch(SharedSearchKey key, InFlightSearch search) {
+        synchronized (IN_FLIGHT_LOCK) {
+            IN_FLIGHT_BY_KEY.remove(key, search);
+            List<PendingExplorerMapComponent> waiters = List.copyOf(search.waiters);
+            for (PendingExplorerMapComponent waiter : waiters) {
+                IN_FLIGHT_REQUESTS.remove(waiter.requestId());
+            }
+            return waiters;
+        }
+    }
+
+    private static void completeGroupOnMainThread(
+            ServerLevel level,
+            List<PendingExplorerMapComponent> waiters,
+            @Nullable BlockPos foundPos,
+            @Nullable Holder<Structure> matchedStructure,
+            @Nullable ResourceLocation matchedStructureId,
+            Map<Byte, byte[]> previewsByZoom
+    ) {
+        Map<Byte, MapId> sharedMapIdsByZoom = new HashMap<>();
+        for (PendingExplorerMapComponent waiter : waiters) {
+            ResourceLocation finalDecorationId = (waiter.autoDecoration() && matchedStructure != null)
+                    ? decorationHolderToId(resolveAutoDecoration(matchedStructure))
+                    : waiter.decorationId();
+            String finalDisplayName = (waiter.autoDisplayName() && matchedStructure != null)
+                    ? resolveAutoDisplayName(matchedStructure)
+                    : waiter.displayNameKey();
+
+            MapId sharedMapId = null;
+            if (foundPos != null) {
+                sharedMapId = sharedMapIdsByZoom.computeIfAbsent(waiter.zoom(), zoomKey -> {
+                    MapItemSavedData savedData = MapItemSavedData.createFresh(
+                            foundPos.getX(),
+                            foundPos.getZ(),
+                            zoomKey,
+                            true,
+                            true,
+                            level.dimension()
+                    );
+                    byte[] precomputedColors = previewsByZoom.get(zoomKey);
+                    if (precomputedColors != null && precomputedColors.length == FastBiomePreviewRenderer.MAP_PIXELS) {
+                        for (int pz = 0; pz < FastBiomePreviewRenderer.MAP_SIZE; pz++) {
+                            for (int px = 0; px < FastBiomePreviewRenderer.MAP_SIZE; px++) {
+                                byte packed = precomputedColors[px + pz * FastBiomePreviewRenderer.MAP_SIZE];
+                                if (packed != 0) {
+                                    savedData.setColor(px, pz, packed);
+                                }
+                            }
+                        }
+                    } else {
+                        FastBiomePreviewRenderer.renderIntoSavedData(level, savedData);
+                    }
+                    MapId mapId = level.getFreeMapId();
+                    level.setMapData(mapId, savedData);
+                    return mapId;
+                });
+            }
+
+            ResolvedMapResult result = (foundPos != null && sharedMapId != null)
+                    ? new ResolvedMapResult(true, sharedMapId, foundPos, matchedStructureId, finalDecorationId, finalDisplayName, waiter.useCustomName())
+                    : ResolvedMapResult.notFound(finalDecorationId, finalDisplayName, waiter.useCustomName());
+
+            finalizeSingleWaiter(level, waiter, result);
+        }
+    }
+
+    private static void finalizeSingleWaiter(
             ServerLevel level,
             PendingExplorerMapComponent pending,
-            @Nullable BlockPos foundPos,
-            @Nullable ResourceLocation matchedStructureId,
-            @Nullable byte[] precomputedColors,
-            ResourceLocation finalDecorationId,
-            String finalDisplayName
+            ResolvedMapResult result
     ) {
-        ResolvedMapResult result;
-        if (foundPos != null) {
-            MapItemSavedData savedData = MapItemSavedData.createFresh(
-                    foundPos.getX(),
-                    foundPos.getZ(),
-                    pending.zoom(),
-                    true,
-                    true,
-                    level.dimension()
-            );
-            if (precomputedColors != null && precomputedColors.length == FastBiomePreviewRenderer.MAP_PIXELS) {
-                for (int pz = 0; pz < FastBiomePreviewRenderer.MAP_SIZE; pz++) {
-                    for (int px = 0; px < FastBiomePreviewRenderer.MAP_SIZE; px++) {
-                        byte packed = precomputedColors[px + pz * FastBiomePreviewRenderer.MAP_SIZE];
-                        if (packed != 0) {
-                            savedData.setColor(px, pz, packed);
-                        }
-                    }
-                }
-            }
-            MapId mapId = level.getFreeMapId();
-            level.setMapData(mapId, savedData);
-            result = new ResolvedMapResult(
-                    true, mapId, foundPos, matchedStructureId, finalDecorationId, finalDisplayName, pending.useCustomName()
-            );
-        } else {
-            result = ResolvedMapResult.notFound(finalDecorationId, finalDisplayName, pending.useCustomName());
-        }
-
         UUID deferredBuyer = PENDING_BUYERS.remove(pending.requestId());
         if (deferredBuyer != null && result.found() && result.matchedStructureId() != null && result.targetPos() != null) {
             ExplorerMapHistorySavedData.get(level).record(

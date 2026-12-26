@@ -97,4 +97,48 @@ class ZeroChunkStructureLocatorTest {
         assertFalse(ZeroChunkStructureLocator.isExcluded(Map.of(), tavern, chunkA));
         assertFalse(ZeroChunkStructureLocator.isExcluded(excluded, null, chunkA));
     }
+
+    @Test
+    void scalesRandomSpreadSearchRadiusBySpacingMatchingVanilla() {
+        // Buried treasure (spacing 1, radius 50) -> 50 chunks
+        assertEquals(50, ZeroChunkStructureLocator.computeEffectiveRadiusChunks(50, 1));
+
+        // Pillager outpost (spacing 32, default ExplorationMapFunction radius 50) -> 1600 chunks
+        assertEquals(1600, ZeroChunkStructureLocator.computeEffectiveRadiusChunks(50, 32));
+
+        // Woodland mansion (spacing 80, Cartographer radius 100) -> clamped to MAX_RADIUS_CHUNKS (2048)
+        assertEquals(ZeroChunkStructureLocator.MAX_RADIUS_CHUNKS,
+                ZeroChunkStructureLocator.computeEffectiveRadiusChunks(100, 80));
+
+        // Extreme values never overflow int
+        assertEquals(ZeroChunkStructureLocator.MAX_RADIUS_CHUNKS,
+                ZeroChunkStructureLocator.computeEffectiveRadiusChunks(Integer.MAX_VALUE, 100));
+    }
+
+    @Test
+    void minCellRingNeverSkipsCornerCellsBetweenBands() {
+        // First band starts at ring 0
+        assertEquals(0, ZeroChunkStructureLocator.computeMinCellRing(-1, 32));
+
+        // For prevBandMax = 128, spacing = 16: corner cell at ring 6 has dist >= 96*sqrt(2) = 135.7 > 128,
+        // so the next band MUST include ring 6 (minCellRing <= 6).
+        int minRing = ZeroChunkStructureLocator.computeMinCellRing(128, 16);
+        assertTrue(minRing <= 5, "Expected minCellRing <= 5 to cover ring-6 diagonal corners, got " + minRing);
+
+        // Verify generally across several (prevBandMax, spacing) pairs that every excluded ring
+        // is strictly inside prevBandMax even at its farthest corner.
+        for (int prevBand : new int[]{48, 128, 288, 640, 1152}) {
+            for (int spacing : new int[]{1, 8, 16, 32, 60, 80}) {
+                int startRing = ZeroChunkStructureLocator.computeMinCellRing(prevBand, spacing);
+                if (startRing > 0) {
+                    int skippedRing = startRing - 1;
+                    // Max possible Euclidean distance of any chunk inside Chebyshev ring `skippedRing`
+                    double maxCornerDist = Math.hypot((skippedRing + 1) * (double) spacing, (skippedRing + 1) * (double) spacing);
+                    assertTrue(maxCornerDist <= prevBand + 1e-6,
+                            "Skipped ring " + skippedRing + " for prevBand=" + prevBand + ", spacing=" + spacing
+                                    + " could have corner dist " + maxCornerDist);
+                }
+            }
+        }
+    }
 }

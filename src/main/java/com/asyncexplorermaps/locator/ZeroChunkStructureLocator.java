@@ -67,6 +67,9 @@ public final class ZeroChunkStructureLocator {
     private record CandidateEntry(ChunkPos chunkPos, List<Holder<Structure>> structures, long distSq) {
     }
 
+    private record SearchOutcome(@Nullable Pair<BlockPos, Holder<Structure>> hit, boolean hadErrors) {
+    }
+
     private static final Map<CacheKey, Optional<CachedHit>> RESULT_CACHE = new ConcurrentHashMap<>();
 
     private ZeroChunkStructureLocator() {
@@ -266,13 +269,40 @@ public final class ZeroChunkStructureLocator {
             return null;
         }
 
-        Pair<BlockPos, Holder<Structure>> found = findNearestPairUncached(
+        SearchOutcome outcome = findNearestPairUncached(
                 level, structureSet, origin, radiusChunks, excludedByStructure, cancelToken
         );
-        if (!hasExclusions && (cancelToken == null || !cancelToken.get())) {
+        Pair<BlockPos, Holder<Structure>> found = outcome.hit();
+        if (!hasExclusions && (cancelToken == null || !cancelToken.get()) && (found != null || !outcome.hadErrors())) {
             putCache(cacheKey, toCachedHit(found));
         }
         return found;
+    }
+
+    /**
+     * Converts vanilla's RandomSpread cell-ring search radius into an effective chunk radius
+     * ({@code requestedRadius * maxSpacing}), clamped to {@link #MAX_RADIUS_CHUNKS}.
+     * Matches vanilla ChunkGenerator.findNearestMapStructure where radius=50 with spacing=32
+     * (e.g. Pillager Outpost) searches 50 cell rings (1,600 chunks) rather than 50 chunks.
+     */
+    public static int computeEffectiveRadiusChunks(int requestedRadius, int maxSpacing) {
+        int safeReq = Math.max(1, requestedRadius);
+        int safeSpacing = Math.max(1, maxSpacing);
+        long scaled = (long) safeReq * (long) safeSpacing;
+        return (int) Math.min(MAX_RADIUS_CHUNKS, Math.max(safeReq, scaled));
+    }
+
+    /**
+     * Computes the minimum Chebyshev cell ring to inspect when expanding from {@code prevBandMax}
+     * to a larger Euclidean radius band, ensuring corner cells (dist up to sqrt(2) * ring * spacing)
+     * are never skipped between bands.
+     */
+    public static int computeMinCellRing(int prevBandMax, int spacing) {
+        if (prevBandMax < 0) {
+            return 0;
+        }
+        int safeSpacing = Math.max(1, spacing);
+        return Math.max(0, (int) Math.floor(prevBandMax / (safeSpacing * 1.415)) - 1);
     }
 
     /**
@@ -391,8 +421,9 @@ public final class ZeroChunkStructureLocator {
             return null;
         }
 
-        Pair<BlockPos, Holder<Structure>> found = findNearestPairUncached(level, tagOpt.get(), origin, radiusChunks, null, cancelToken);
-        if (cancelToken == null || !cancelToken.get()) {
+        SearchOutcome outcome = findNearestPairUncached(level, tagOpt.get(), origin, radiusChunks, null, cancelToken);
+        Pair<BlockPos, Holder<Structure>> found = outcome.hit();
+        if ((cancelToken == null || !cancelToken.get()) && (found != null || !outcome.hadErrors())) {
             putCache(cacheKey, toCachedHit(found));
         }
         return found != null ? found.getFirst() : null;
@@ -428,10 +459,11 @@ public final class ZeroChunkStructureLocator {
             return null;
         }
 
-        Pair<BlockPos, Holder<Structure>> found = findNearestPairUncached(
+        SearchOutcome outcome = findNearestPairUncached(
                 level, HolderSet.direct(holderOpt.get()), origin, radiusChunks, null, cancelToken
         );
-        if (cancelToken == null || !cancelToken.get()) {
+        Pair<BlockPos, Holder<Structure>> found = outcome.hit();
+        if ((cancelToken == null || !cancelToken.get()) && (found != null || !outcome.hadErrors())) {
             putCache(cacheKey, toCachedHit(found));
         }
         return found != null ? found.getFirst() : null;
@@ -467,14 +499,15 @@ public final class ZeroChunkStructureLocator {
                 }
             }
 
-            Pair<BlockPos, Holder<Structure>> found = findNearestPairUncached(level, structureSet, origin, radiusChunks, null, cancelToken);
-            if (cancelToken == null || !cancelToken.get()) {
+            SearchOutcome outcome = findNearestPairUncached(level, structureSet, origin, radiusChunks, null, cancelToken);
+            Pair<BlockPos, Holder<Structure>> found = outcome.hit();
+            if ((cancelToken == null || !cancelToken.get()) && (found != null || !outcome.hadErrors())) {
                 putCache(cacheKey, toCachedHit(found));
             }
             return found;
         }
 
-        return findNearestPairUncached(level, structureSet, origin, radiusChunks, null, cancelToken);
+        return findNearestPairUncached(level, structureSet, origin, radiusChunks, null, cancelToken).hit();
     }
 
     @Nullable
@@ -529,8 +562,7 @@ public final class ZeroChunkStructureLocator {
         return Optional.of(new CachedHit(pair.getFirst(), id));
     }
 
-    @Nullable
-    private static Pair<BlockPos, Holder<Structure>> findNearestPairUncached(
+    private static SearchOutcome findNearestPairUncached(
             ServerLevel level,
             HolderSet<Structure> structureSet,
             BlockPos origin,
@@ -547,28 +579,34 @@ public final class ZeroChunkStructureLocator {
         var registryAccess = level.registryAccess();
 
         Map<StructurePlacement, List<Holder<Structure>>> byPlacement = new LinkedHashMap<>();
+        int maxSpacing = 1;
         for (Holder<Structure> holder : structureSet) {
             for (StructurePlacement placement : structureState.getPlacementsForStructure(holder)) {
                 byPlacement.computeIfAbsent(placement, k -> new ArrayList<>()).add(holder);
+                if (placement instanceof RandomSpreadStructurePlacement spread) {
+                    maxSpacing = Math.max(maxSpacing, Math.max(1, spread.spacing()));
+                }
             }
         }
         if (byPlacement.isEmpty()) {
-            return null;
+            return new SearchOutcome(null, false);
         }
 
         boolean hasExclusions = excludedByStructure != null && !excludedByStructure.isEmpty();
         int centerChunkX = SectionPos.blockToSectionCoord(origin.getX());
         int centerChunkZ = SectionPos.blockToSectionCoord(origin.getZ());
-        int[] bands = computeSearchBands(radiusChunks);
+        int effectiveRadiusChunks = computeEffectiveRadiusChunks(radiusChunks, maxSpacing);
+        int[] bands = computeSearchBands(effectiveRadiusChunks);
         int maxChecks = safeMaxCandidateChecks();
         int checked = 0;
 
         Set<Long> visitedChunks = new HashSet<>();
+        AtomicBoolean encounteredError = new AtomicBoolean(false);
         int prevBandMax = -1;
 
         for (int bandMax : bands) {
             if (isCancelled(cancelToken, level) || checked >= maxChecks) {
-                return null;
+                return new SearchOutcome(null, encounteredError.get());
             }
 
             List<CandidateEntry> bandCandidates = collectBandCandidatesSorted(
@@ -577,6 +615,7 @@ public final class ZeroChunkStructureLocator {
                     seed,
                     centerChunkX,
                     centerChunkZ,
+                    radiusChunks,
                     prevBandMax,
                     bandMax,
                     visitedChunks,
@@ -586,7 +625,7 @@ public final class ZeroChunkStructureLocator {
 
             for (CandidateEntry candidate : bandCandidates) {
                 if (isCancelled(cancelToken, level) || checked >= maxChecks) {
-                    return null;
+                    return new SearchOutcome(null, encounteredError.get());
                 }
 
                 long candidateChunkLong = candidate.chunkPos().toLong();
@@ -594,7 +633,7 @@ public final class ZeroChunkStructureLocator {
 
                 for (Holder<Structure> holder : candidate.structures()) {
                     if (isCancelled(cancelToken, level)) {
-                        return null;
+                        return new SearchOutcome(null, encounteredError.get());
                     }
                     if (hasExclusions) {
                         ResourceLocation holderId = holder.unwrapKey().map(ResourceKey::location).orElse(null);
@@ -612,10 +651,11 @@ public final class ZeroChunkStructureLocator {
                             templateManager,
                             seed,
                             level,
-                            candidate.chunkPos()
+                            candidate.chunkPos(),
+                            encounteredError
                     );
                     if (pos != null) {
-                        return Pair.of(pos.immutable(), holder);
+                        return new SearchOutcome(Pair.of(pos.immutable(), holder), encounteredError.get());
                     }
                 }
 
@@ -625,7 +665,7 @@ public final class ZeroChunkStructureLocator {
             }
         }
 
-        return null;
+        return new SearchOutcome(null, encounteredError.get());
     }
 
     private static List<CandidateEntry> collectBandCandidatesSorted(
@@ -634,6 +674,7 @@ public final class ZeroChunkStructureLocator {
             long seed,
             int centerChunkX,
             int centerChunkZ,
+            int requestedRadius,
             int prevBandMax,
             int bandMax,
             Set<Long> visitedChunks,
@@ -664,10 +705,17 @@ public final class ZeroChunkStructureLocator {
                 }
             } else if (placement instanceof RandomSpreadStructurePlacement spread) {
                 int spacing = Math.max(1, spread.spacing());
+                int placementMaxChunks = computeEffectiveRadiusChunks(requestedRadius, spacing);
+                if (prevBandMax >= placementMaxChunks) {
+                    continue;
+                }
+                int placementBandMax = Math.min(bandMax, placementMaxChunks);
+                long placementMaxDistSq = (long) placementBandMax * (long) placementBandMax;
+
                 int centerCellX = Math.floorDiv(centerChunkX, spacing);
                 int centerCellZ = Math.floorDiv(centerChunkZ, spacing);
-                int minCellRing = prevBandMax < 0 ? 0 : Math.max(0, (prevBandMax / spacing) - 1);
-                int maxCellRing = (bandMax / spacing) + 1;
+                int minCellRing = computeMinCellRing(prevBandMax, spacing);
+                int maxCellRing = Math.min(Math.max(1, requestedRadius), (placementBandMax / spacing) + 1);
 
                 for (int ring = minCellRing; ring <= maxCellRing; ring++) {
                     if (cancelToken != null && cancelToken.get()) {
@@ -684,7 +732,7 @@ public final class ZeroChunkStructureLocator {
                             long dx = potential.x - centerChunkX;
                             long dz = potential.z - centerChunkZ;
                             long distSq = dx * dx + dz * dz;
-                            if (distSq <= maxDistSq && (prevBandMax < 0 || distSq > minDistSq)) {
+                            if (distSq <= placementMaxDistSq && (prevBandMax < 0 || distSq > minDistSq)) {
                                 long key = potential.toLong();
                                 if (!visitedChunks.contains(key)
                                         && spread.isStructureChunk(structureState, potential.x, potential.z)) {
@@ -696,7 +744,7 @@ public final class ZeroChunkStructureLocator {
                 }
             } else if (prevBandMax < CUSTOM_PLACEMENT_MAX_CHUNK_RADIUS) {
                 int startRing = Math.max(0, prevBandMax + 1);
-                int endRing = Math.min(bandMax, CUSTOM_PLACEMENT_MAX_CHUNK_RADIUS);
+                int endRing = Math.min(Math.min(bandMax, Math.max(1, requestedRadius)), CUSTOM_PLACEMENT_MAX_CHUNK_RADIUS);
                 for (int ring = startRing; ring <= endRing; ring++) {
                     if (cancelToken != null && cancelToken.get()) {
                         return List.of();
@@ -750,7 +798,8 @@ public final class ZeroChunkStructureLocator {
             StructureTemplateManager templateManager,
             long seed,
             ServerLevel heightAccessor,
-            ChunkPos chunkPos
+            ChunkPos chunkPos,
+            AtomicBoolean encounteredError
     ) {
         try {
             Structure.GenerationContext ctx = new Structure.GenerationContext(
@@ -767,7 +816,11 @@ public final class ZeroChunkStructureLocator {
             Optional<Structure.GenerationStub> stub = structure.findValidGenerationPoint(ctx);
             return stub.map(Structure.GenerationStub::position).orElse(null);
         } catch (Throwable t) {
-            AsyncExplorerMaps.LOGGER.debug("Skipped candidate {} for structure due to error: {}", chunkPos, t.getMessage());
+            if (encounteredError.compareAndSet(false, true)) {
+                AsyncExplorerMaps.LOGGER.warn("Skipped candidate {} for structure due to error (suppressing empty cache): {}", chunkPos, t.getMessage());
+            } else {
+                AsyncExplorerMaps.LOGGER.debug("Skipped candidate {} for structure due to error: {}", chunkPos, t.getMessage());
+            }
             return null;
         }
     }
